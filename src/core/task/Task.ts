@@ -255,6 +255,36 @@ function queuedResponseForAsk(type: ClineAsk, text?: string): QueuedAskResolutio
 const FORCED_CONTEXT_REDUCTION_PERCENT = 75 // Keep 75% of context (remove 25%) on context window errors
 const MAX_CONTEXT_WINDOW_RETRIES = 3 // Maximum retries for context window errors
 
+/**
+ * Order user-message content as [tool_results, other blocks], preserving order within each
+ * group. Anthropic rejects a user message answering tool_use blocks unless its tool_result
+ * blocks come first and contiguous ("tool_use ids were found without tool_result blocks
+ * immediately after").
+ */
+function toolResultsFirst<T extends { type: string }>(blocks: T[]): T[] {
+	return [
+		...blocks.filter((block) => block.type === "tool_result"),
+		...blocks.filter((block) => block.type !== "tool_result"),
+	]
+}
+
+/**
+ * Remove the flushed blocks from the live content by value, wherever they now sit: the
+ * tool_result-first ordering can move a block pushed during the flush ahead of flushed
+ * images or text. Returns undefined when any flushed block is no longer present, so the
+ * caller keeps everything rather than dropping unsaved content.
+ */
+function removeAcknowledgedBlocks<T>(live: T[], flushed: T[]): T[] | undefined {
+	const remaining = live.map((block) => ({ block, key: JSON.stringify(block) }))
+	for (const block of flushed) {
+		const key = JSON.stringify(block)
+		const index = remaining.findIndex((entry) => entry.key === key)
+		if (index === -1) return undefined
+		remaining.splice(index, 1)
+	}
+	return remaining.map((entry) => entry.block)
+}
+
 export interface TaskOptions extends CreateTaskOptions {
 	provider: ClineProvider
 	apiConfiguration: ProviderSettings
@@ -590,14 +620,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		this.userMessageContent.push(toolResult)
 
-		// Partition into [tool_results, other blocks], preserving order within
-		// each group, so results stay first and contiguous regardless of what
-		// other content (images, text) arrived between pushes.
-		const results = this.userMessageContent.filter(
-			(block): block is Anthropic.ToolResultBlockParam => block.type === "tool_result",
-		)
-		const others = this.userMessageContent.filter((block) => block.type !== "tool_result")
-		this.userMessageContent.splice(0, this.userMessageContent.length, ...results, ...others)
+		// Keep results first and contiguous regardless of what other content
+		// (images, text) arrived between pushes. The array is reordered in place
+		// because callers may hold a reference to it.
+		this.userMessageContent.splice(0, this.userMessageContent.length, ...toolResultsFirst(this.userMessageContent))
 
 		return true
 	}
@@ -871,8 +897,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		if (last?.role === "user") await this.overwriteApiConversationHistory(this.apiConversationHistory.slice(0, -1))
 		await this.assertStartExclusion()
-		// Commit the exact correlated result before leaving the capable phase.
-		await this.addToApiConversationHistory({ role: "user", content: results })
+		// Commit the exact correlated result before leaving the capable phase. Results
+		// were appended after any images or text the flushed turn carried.
+		await this.addToApiConversationHistory({ role: "user", content: toolResultsFirst(results) })
 		await this.restoreLiveStatusOnResume()
 		await this.assertStartExclusion()
 		return this.prepareTaskLoop([{ type: "text", text: "Continue from the recorded answer." }])
@@ -1656,11 +1683,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			)
 				await this.mutatePendingQuestion((item) => clearPendingQuestion(item, question.id, "durable_result"))
 			// Acknowledge only after API publication and corresponding metadata clears succeed.
-			if (
-				JSON.stringify(this.userMessageContent.slice(0, pendingContent.length)) ===
-				JSON.stringify(pendingContent)
-			)
-				this.userMessageContent = this.userMessageContent.slice(pendingContent.length)
+			const remaining = removeAcknowledgedBlocks(this.userMessageContent, pendingContent)
+			if (remaining) this.userMessageContent = remaining
 			this.pendingToolFlushMessageId = undefined
 		} else {
 			console.warn(

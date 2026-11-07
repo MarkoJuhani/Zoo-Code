@@ -4,6 +4,7 @@ import * as fs from "fs/promises"
 import * as os from "os"
 import * as path from "path"
 import * as vscode from "vscode"
+import type { Anthropic } from "@anthropic-ai/sdk"
 
 import type { GlobalState, ProviderSettings } from "@roo-code/types"
 import { TelemetryService } from "@roo-code/telemetry"
@@ -511,5 +512,46 @@ describe("flushPendingToolResultsToHistory", () => {
 		)
 		expect(saved).toHaveLength(1)
 		expect(saved[0].content).toEqual([{ type: "tool_result", tool_use_id: "failed-result", content: "retained" }])
+	})
+
+	it("acknowledges flushed blocks after a tool_result pushed during the save is reordered ahead of them", async () => {
+		const task = new Task({
+			provider: mockProvider,
+			apiConfiguration: mockApiConfig,
+			task: "test task",
+			startTask: false,
+			onCreated: (task) => tasks.push(task),
+		})
+		task.assistantMessageSavedToHistory = true
+
+		const flushedResult: Anthropic.ToolResultBlockParam = {
+			type: "tool_result",
+			tool_use_id: "tool-image",
+			content: "Read image",
+		}
+		const flushedImage: Anthropic.ImageBlockParam = {
+			type: "image",
+			source: { type: "base64", media_type: "image/png", data: "flushed-image" },
+		}
+		const lateResult: Anthropic.ToolResultBlockParam = {
+			type: "tool_result",
+			tool_use_id: "tool-late",
+			content: "Arrived during the save",
+		}
+		task.userMessageContent = [flushedResult, flushedImage]
+
+		// A parallel tool finishes while the history write is in flight. The real push
+		// reorders the live content to [flushedResult, lateResult, flushedImage].
+		const save = task["saveApiConversationHistory"].bind(task)
+		task["saveApiConversationHistory"] = async (merge?: boolean) => {
+			task.pushToolResultToUserContent(lateResult)
+			return save(merge)
+		}
+
+		await task.flushPendingToolResultsToHistory()
+
+		expect(task.apiConversationHistory[0].content).toEqual([flushedResult, flushedImage])
+		// Only the late result remains pending, so the next turn cannot resend the flushed ones.
+		expect(task.userMessageContent).toEqual([lateResult])
 	})
 })

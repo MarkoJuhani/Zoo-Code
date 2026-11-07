@@ -468,6 +468,38 @@ describe("durable question runtime barrier", () => {
 		expect(task["initiateTaskLoop"]).toHaveBeenCalledTimes(1)
 	})
 
+	it("keeps tool_result blocks ahead of a flushed image when the answered question resumes", async () => {
+		const { task } = await fixture()
+		const image = {
+			type: "image" as const,
+			source: { type: "base64" as const, media_type: "image/png" as const, data: "flushed-image" },
+		}
+		task.apiConversationHistory = [
+			{
+				role: "assistant",
+				content: [
+					{ type: "tool_use", id: "read", name: "read_file", input: {} },
+					{ type: "tool_use", id: "call", name: "ask_followup_question", input: {} },
+				],
+			},
+			// The parallel read_file result and its image were flushed before the restart.
+			{ role: "user", content: [{ type: "tool_result", tool_use_id: "read", content: "Read image" }, image] },
+		]
+		task["initiateTaskLoop"] = vi.fn(async (content) => {
+			await task["addToApiConversationHistory"]({ role: "user", content })
+		})
+		const resumed = task["resumePendingQuestion"]()
+		await vi.waitFor(() => expect(task.clineMessages[0]?.ask).toBe("followup"))
+		task.handleWebviewAskResponse("messageResponse", "", undefined, ownership)
+		await resumed
+		// Anthropic rejects an image between tool_result blocks (GitHub #1307).
+		expect(task.apiConversationHistory[1].content).toEqual([
+			{ type: "tool_result", tool_use_id: "read", content: "Read image" },
+			{ type: "tool_result", tool_use_id: "call", content: "<user_message>\n\n</user_message>" },
+			image,
+		])
+	})
+
 	it("rehydrates through the real history-loading entry point instead of asking for generic resume approval", async () => {
 		const { task, stored } = await fixture()
 		task["cloudSyncedMessageTimestamps"] = new Set()
