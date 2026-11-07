@@ -51,13 +51,15 @@ describe("B1 read-only strict temporary-disk fault/restart prerequisite", () => 
 				writeAuthorized: false,
 				retryAuthorized: false,
 			})
-			// Ordinary safeWriteJson restores its backup even when the injected rename actually committed.
-			expect(observation.record).toBe(scenario === "success" ? "one_matching_proposed_result" : "no_result")
+			// Ordinary safeWriteJson commits with a single rename and keeps no backup, so an error
+			// raised after the rename actually committed leaves the committed result in place.
+			const committed = scenario !== "no_commit"
+			expect(observation.record).toBe(committed ? "one_matching_proposed_result" : "no_result")
 			const restarted = await observeManualSupersedeB1Readback(file, input)
 			expect(restarted.record).toBe(observation.record)
 			expect(
 				JSON.stringify(await actual.readFile(file, "utf8")).match(/zoo.manual_supersede.B1.v1:/g)?.length ?? 0,
-			).toBe(scenario === "success" ? 1 : 0)
+			).toBe(committed ? 1 : 0)
 		},
 	)
 
