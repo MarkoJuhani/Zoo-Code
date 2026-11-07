@@ -7,6 +7,7 @@ import { asyncStreamFrom, collectStream } from "../../../test-utils/stream"
 import { makeCreateMessageMetadata } from "../../../test-utils/api"
 import type { ApiStreamChunk } from "../../../api/transform/stream"
 import { clearAllMocks } from "../../../test-utils/reset"
+import { TelemetryService } from "@roo-code/telemetry"
 
 // Mock TelemetryService
 vitest.mock("@roo-code/telemetry", () => ({
@@ -614,6 +615,55 @@ describe("AnthropicHandler", () => {
 			const promise = stream.next()
 			controller.abort()
 			await expect(promise).rejects.toMatchObject({ name: "AbortError" })
+		})
+
+		it("should reject with AbortError when the SDK stream ends quietly after an abort", async () => {
+			const controller = new AbortController()
+			// The SDK stream returns quietly (no throw) once its request signal aborts.
+			async function* quietOnAbort(signal: AbortSignal) {
+				yield {
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "text", text: "Partial summ" },
+				}
+				controller.abort()
+				if (signal.aborted) return
+				yield { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ary" } }
+			}
+			mockCreate.mockImplementationOnce(async (_params: unknown, options?: { signal?: AbortSignal }) =>
+				quietOnAbort(options!.signal!),
+			)
+
+			const chunks: ApiStreamChunk[] = []
+			const consume = async () => {
+				for await (const chunk of handler.createMessage(
+					systemPrompt,
+					[{ role: "user", content: "Hello" }],
+					makeCreateMessageMetadata({ abortSignal: controller.signal }),
+				)) {
+					chunks.push(chunk)
+				}
+			}
+
+			// A caller such as condense must not receive a cut-off result as a completed one.
+			await expect(consume()).rejects.toMatchObject({ name: "AbortError" })
+			expect(chunks).toEqual([{ type: "text", text: "Partial summ" }])
+		})
+
+		it("should not report a cancelled request to telemetry", async () => {
+			const controller = new AbortController()
+			controller.abort()
+			const abortError = Object.assign(new Error("Request was aborted."), { name: "APIUserAbortError" })
+			mockCreate.mockRejectedValueOnce(abortError)
+
+			const stream = handler.createMessage(
+				systemPrompt,
+				[{ role: "user", content: "Hello" }],
+				makeCreateMessageMetadata({ abortSignal: controller.signal }),
+			)
+
+			await expect(stream.next()).rejects.toBe(abortError)
+			expect(TelemetryService.instance.captureException).not.toHaveBeenCalled()
 		})
 
 		it("should not pre-abort the bridged signal for a pending external signal", async () => {

@@ -23,7 +23,13 @@ import { getAnthropicProviderReasoning } from "../transform/reasoning"
 import { handleProviderError } from "./utils/error-handler"
 
 import { BaseProvider } from "./base-provider"
-import { bridgeExternalAbortSignal, hasUsableTimeout, toSdkTimeoutMs } from "./utils/abort-signal"
+import {
+	bridgeExternalAbortSignal,
+	hasUsableTimeout,
+	isRequestAborted,
+	throwIfAborted,
+	toSdkTimeoutMs,
+} from "./utils/abort-signal"
 import type { SingleCompletionHandler, ApiHandlerCreateMessageMetadata, CompletePromptOptions } from "../index"
 import { calculateApiCostAnthropic } from "../../shared/cost"
 import {
@@ -232,14 +238,17 @@ export class AnthropicHandler extends BaseProvider implements SingleCompletionHa
 						})(),
 					)
 				} catch (error) {
-					TelemetryService.instance.captureException(
-						new ApiProviderError(
-							error instanceof Error ? error.message : String(error),
-							this.providerName,
-							modelId,
-							"createMessage",
-						),
-					)
+					// A cancelled request is the caller's own doing, not a provider failure.
+					if (!isRequestAborted(error, abortSignal)) {
+						TelemetryService.instance.captureException(
+							new ApiProviderError(
+								error instanceof Error ? error.message : String(error),
+								this.providerName,
+								modelId,
+								"createMessage",
+							),
+						)
+					}
 					// The request failed before streaming: detach the bridged listener so
 					// it cannot outlive this request.
 					removeExternalAbortListener()
@@ -264,14 +273,17 @@ export class AnthropicHandler extends BaseProvider implements SingleCompletionHa
 						abortSignal ? { signal: abortSignal } : undefined,
 					)) as any
 				} catch (error) {
-					TelemetryService.instance.captureException(
-						new ApiProviderError(
-							error instanceof Error ? error.message : String(error),
-							this.providerName,
-							modelId,
-							"createMessage",
-						),
-					)
+					// A cancelled request is the caller's own doing, not a provider failure.
+					if (!isRequestAborted(error, abortSignal)) {
+						TelemetryService.instance.captureException(
+							new ApiProviderError(
+								error instanceof Error ? error.message : String(error),
+								this.providerName,
+								modelId,
+								"createMessage",
+							),
+						)
+					}
 					// The request failed before streaming: detach the bridged listener so
 					// it cannot outlive this request.
 					removeExternalAbortListener()
@@ -388,6 +400,11 @@ export class AnthropicHandler extends BaseProvider implements SingleCompletionHa
 					break
 			}
 		}
+
+		// The Anthropic SDK stream ends quietly when its request signal aborts. Surface
+		// that as an AbortError so a caller never takes the partial output as complete
+		// (for example a condense summary cut off by a cancel).
+		throwIfAborted(abortSignal)
 
 		if (inputTokens > 0 || outputTokens > 0 || cacheWriteTokens > 0 || cacheReadTokens > 0) {
 			const { totalCost } = calculateApiCostAnthropic(

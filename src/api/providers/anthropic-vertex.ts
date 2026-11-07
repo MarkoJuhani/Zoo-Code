@@ -25,7 +25,7 @@ import {
 
 import { BaseProvider } from "./base-provider"
 import { withFinallyCleanup } from "./stream-cleanup"
-import { bridgeExternalAbortSignal, hasUsableTimeout, toSdkTimeoutMs } from "./utils/abort-signal"
+import { bridgeExternalAbortSignal, hasUsableTimeout, throwIfAborted, toSdkTimeoutMs } from "./utils/abort-signal"
 import { NOT_PROVIDED } from "./constants"
 import { parseVertexJsonCredentials } from "./utils/vertex-credentials"
 import type { SingleCompletionHandler, ApiHandlerCreateMessageMetadata, CompletePromptOptions } from "../index"
@@ -237,6 +237,11 @@ export class AnthropicVertexHandler extends BaseProvider implements SingleComple
 				}
 			}
 		}
+
+		// The Anthropic SDK stream ends quietly when its request signal aborts. Surface
+		// that as an AbortError so a caller never takes the partial output as complete
+		// (for example a condense summary cut off by a cancel).
+		throwIfAborted(abortSignal)
 	}
 
 	getModel() {

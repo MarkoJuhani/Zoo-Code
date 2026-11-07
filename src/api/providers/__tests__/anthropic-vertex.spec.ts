@@ -812,6 +812,41 @@ describe("VertexHandler", () => {
 			await expect(promise).rejects.toMatchObject({ name: "AbortError" })
 		})
 
+		it("should reject with AbortError when the SDK stream ends quietly after an abort", async () => {
+			const controller = new AbortController()
+			// The SDK stream returns quietly (no throw) once its request signal aborts.
+			async function* quietOnAbort(signal: AbortSignal) {
+				yield {
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "text", text: "Partial summ" },
+				}
+				controller.abort()
+				if (signal.aborted) return
+				yield { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ary" } }
+			}
+			vitest
+				.spyOn(handler["client"].messages, "create")
+				.mockImplementation(
+					(_params: unknown, options?: { signal?: AbortSignal | null }) =>
+						quietOnAbort(options!.signal!) as never,
+				)
+
+			const chunks: unknown[] = []
+			const consume = async () => {
+				for await (const chunk of handler.createMessage(
+					systemPrompt,
+					[{ role: "user", content: "Hello" }],
+					makeCreateMessageMetadata({ abortSignal: controller.signal }),
+				)) {
+					chunks.push(chunk)
+				}
+			}
+
+			await expect(consume()).rejects.toMatchObject({ name: "AbortError" })
+			expect(chunks).toEqual([{ type: "text", text: "Partial summ" }])
+		})
+
 		it("should remove the external abort listener when the stream completes", async () => {
 			const handlerWithSignal = new AnthropicVertexHandler({
 				apiModelId: "claude-3-5-sonnet-v2@20241022",
