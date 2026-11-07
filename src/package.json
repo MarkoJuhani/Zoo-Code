@@ -385,6 +385,16 @@
 					"maximum": 3600,
 					"description": "%settings.apiRequestTimeout.description%"
 				},
+				"zoo-code.openAiCodexPromptCacheTtl": {
+					"type": "string",
+					"enum": [
+						"off",
+						"30m",
+						"12h"
+					],
+					"default": "off",
+					"description": "%settings.openAiCodexPromptCacheTtl.description%"
+				},
 				"zoo-code.newTaskRequireTodos": {
 					"type": "boolean",
 					"default": false,

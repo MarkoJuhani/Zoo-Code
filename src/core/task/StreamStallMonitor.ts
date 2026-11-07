@@ -327,6 +327,7 @@ export class StreamStallMonitor {
 			`responseId=${transport.responseId ?? "none"}`,
 			`requestId=${transport.requestId ?? "none"}`,
 			`cfRay=${transport.cfRay ?? "none"}`,
+			...(transport.promptCacheLifetime ? [`promptCache=${transport.promptCacheLifetime}`] : []),
 		].join(" ")
 	}
 

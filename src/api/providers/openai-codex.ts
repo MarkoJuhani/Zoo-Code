@@ -25,6 +25,15 @@ import { ApiStream, ApiStreamUsageChunk } from "../transform/stream"
 import { getModelParams } from "../transform/model-params"
 
 import { BaseProvider } from "./base-provider"
+import {
+	type CodexPromptCacheField,
+	codexPromptCacheField,
+	describeCodexPromptCacheField,
+	getCodexPromptCacheTtl,
+	isCodexPromptCacheFieldRejected,
+	isPromptCacheParamRejection,
+	markCodexPromptCacheFieldRejected,
+} from "./utils/codex-prompt-cache"
 import type {
 	SingleCompletionHandler,
 	ApiHandlerCreateMessageMetadata,
@@ -199,6 +208,8 @@ export class OpenAiCodexHandler extends BaseProvider implements SingleCompletion
 	// accepted the request and its output is already with the caller. Neither transport may be
 	// replayed after that: doing so appends a second generation to the first.
 	private sawSdkEventInCurrentResponse = false
+	/** What the current request asks for: `ttl=30m`, `retention=24h`, `rejected`, or unset. */
+	private promptCacheLifetime?: string
 	// Transport timing and identifiers for the most recent request; read only by stall diagnostics.
 	// Each request records into its own object, so a previous response still being drained for
 	// usage cannot count its events against the next request. The sequence also marks which
@@ -339,13 +350,38 @@ export class OpenAiCodexHandler extends BaseProvider implements SingleCompletion
 			throw error
 		}
 
+		// Opt-in extended prompt-cache lifetime (zoo-code.openAiCodexPromptCacheTtl), skipped once
+		// the backend has rejected the field in this session.
+		const promptCacheTtl = getCodexPromptCacheTtl()
+		let promptCacheField: CodexPromptCacheField | undefined =
+			promptCacheTtl && codexPromptCacheField(model.id, promptCacheTtl)
+		if (promptCacheField && isCodexPromptCacheFieldRejected(promptCacheField)) promptCacheField = undefined
+		let sentBody = promptCacheField ? { ...requestBody, ...promptCacheField } : requestBody
+		this.promptCacheLifetime = promptCacheField && describeCodexPromptCacheField(promptCacheField)
+
 		// Make the request with retry on auth failure
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
-				yield* this.executeRequest(requestBody, model, accessToken, effectiveSessionId, prep, abortSignal)
+				yield* this.executeRequest(sentBody, model, accessToken, effectiveSessionId, prep, abortSignal)
 				return
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error)
+
+				// The backend refused the opt-in cache field before accepting the request: stop
+				// sending it for this session and resend once without it, so the opt-in can
+				// never fail a task. This retry does not use up the auth retry.
+				if (promptCacheField && !this.sawSdkEventInCurrentResponse && isPromptCacheParamRejection(message)) {
+					console.warn(
+						`[openai-codex] Backend rejected ${Object.keys(promptCacheField).join(",")}; ` +
+							"sending requests without it for the rest of this session.",
+					)
+					markCodexPromptCacheFieldRejected(promptCacheField)
+					sentBody = requestBody
+					promptCacheField = undefined
+					this.promptCacheLifetime = "rejected"
+					attempt--
+					continue
+				}
 				const isAuthFailure = /unauthorized|invalid token|not authenticated|authentication|401/i.test(message)
 
 				// Retrying is only safe while nothing has come back yet. Once the SDK has emitted,
@@ -530,6 +566,7 @@ export class OpenAiCodexHandler extends BaseProvider implements SingleCompletion
 			prepareMs: requestStartedAt - prep.startedAt,
 			accessTokenMs: prep.accessTokenMs,
 			eventCount: 0,
+			...(this.promptCacheLifetime ? { promptCacheLifetime: this.promptCacheLifetime } : {}),
 		}
 		this.transportDiagnostics = diagnostics
 

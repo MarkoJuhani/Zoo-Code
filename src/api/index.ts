@@ -139,6 +139,8 @@ export interface ApiStreamTransportDiagnostics {
 	responseId?: string
 	requestId?: string
 	cfRay?: string
+	/** Opt-in prompt-cache lifetime the request asked for (Codex), or "rejected" after a fallback. */
+	promptCacheLifetime?: string
 }
 
 export interface ApiHandler {
