@@ -82,10 +82,14 @@ function parseApiMessages(fileContent: string, taskId: string, filePath: string)
 	return parsedData
 }
 
-async function readApiMessagesFile(taskId: string, filePath: string): Promise<ApiMessage[] | undefined> {
+async function readApiMessagesFile(
+	taskId: string,
+	filePath: string,
+	options?: { recover?: boolean },
+): Promise<ApiMessage[] | undefined> {
 	let fileContent: string
 	try {
-		fileContent = await readFileWithMissingRetry(filePath)
+		fileContent = await readFileWithMissingRetry(filePath, options)
 	} catch (error) {
 		if (getErrorCode(error) === "ENOENT") {
 			return undefined
@@ -156,7 +160,8 @@ export async function readApiMessages({
 				if (await isTargetBound(globalStoragePath, taskId))
 					throw new ApiMessagesReadError("invalid", "Target migration cleanup refused")
 				assertTargetApiEffect(path.dirname(path.dirname(taskDir)), taskId, legacyMessages)
-				const currentLegacy = await readApiMessagesFile(taskId, oldPath)
+				// This lock is already held, so the read must not run lock-taking recovery.
+				const currentLegacy = await readApiMessagesFile(taskId, oldPath, { recover: false })
 				if (JSON.stringify(currentLegacy) !== JSON.stringify(legacyMessages))
 					throw new Error("Legacy migration source changed")
 				checkIdentity()

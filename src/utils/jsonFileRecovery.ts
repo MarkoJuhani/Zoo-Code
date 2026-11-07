@@ -62,6 +62,28 @@ export async function recoverMissingJsonFile(
 }
 
 /**
+ * Put a backup back at the canonical path only while that path is still absent.
+ * A plain rename would replace a file a writer committed after the absence check
+ * (possible once a stale lock is stolen), resurrecting older content. A hard link
+ * fails with EEXIST instead. Filesystems without hard links fall back to rename.
+ *
+ * @returns false when a newer canonical file appeared, so the backup is stale.
+ */
+async function restoreWithoutOverwrite(backupPath: string, absoluteFilePath: string): Promise<boolean> {
+	try {
+		await fs.link(backupPath, absoluteFilePath)
+	} catch (error: unknown) {
+		const code = getErrorCode(error)
+		if (code === "EEXIST") return false
+		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "EXDEV") throw error
+		await fs.rename(backupPath, absoluteFilePath)
+		return true
+	}
+	await fs.unlink(backupPath)
+	return true
+}
+
+/**
  * Heals the canonical path after an interrupted previous write. Must run
  * under the advisory lock and before any data is read or written: temp and
  * backup files are only ever created while that lock is held, so anything
@@ -145,8 +167,9 @@ export async function recoverInterruptedReplacement(
 			backupStats.sort((a, b) => b.mtimeMs - a.mtimeMs)
 			const newestBackupPath = backupStats[0].backupPath
 			try {
-				await fs.rename(newestBackupPath, absoluteFilePath)
-				restoredFrom = newestBackupPath
+				if (await restoreWithoutOverwrite(newestBackupPath, absoluteFilePath)) {
+					restoredFrom = newestBackupPath
+				}
 			} catch (restoreError) {
 				console.error(
 					`Failed to restore interrupted-write backup ${newestBackupPath} to ${absoluteFilePath}:`,

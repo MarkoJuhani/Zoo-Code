@@ -15,7 +15,11 @@ const READ_RETRY_MIN_MS = 1
 const READ_RETRY_MAX_MS = 10
 const READ_RETRY_RANGE_MS = READ_RETRY_MAX_MS - READ_RETRY_MIN_MS + 1
 
-export async function readFileWithMissingRetry(filePath: string): Promise<string> {
+/**
+ * @param options.recover Set to false when the caller already holds this file's
+ * advisory lock: recovery takes the same lock and would wait on itself.
+ */
+export async function readFileWithMissingRetry(filePath: string, options: { recover?: boolean } = {}): Promise<string> {
 	try {
 		return await fs.readFile(filePath, "utf8")
 	} catch (error) {
@@ -29,7 +33,7 @@ export async function readFileWithMissingRetry(filePath: string): Promise<string
 			return await fs.readFile(filePath, "utf8")
 		} catch (retryError) {
 			if (getErrorCode(retryError) !== "ENOENT") throw retryError
-			if (!(await recoverMissingJsonFile(filePath))) throw retryError
+			if (options.recover === false || !(await recoverMissingJsonFile(filePath))) throw retryError
 			return fs.readFile(filePath, "utf8")
 		}
 	}

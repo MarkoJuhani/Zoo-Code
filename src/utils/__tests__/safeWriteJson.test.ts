@@ -25,6 +25,7 @@ vi.mock("fs/promises", async () => {
 		writeFile: vi.fn(actual.writeFile),
 		readFile: vi.fn(actual.readFile),
 		rename: vi.fn(actual.rename),
+		link: vi.fn(actual.link),
 		unlink: vi.fn(actual.unlink),
 		access: vi.fn(actual.access),
 		stat: vi.fn(actual.stat),
@@ -688,7 +689,8 @@ describe("safeWriteJson", () => {
 		},
 	)
 
-	it.each(["rename", "stat"] as const)(
+	// Recovery restores with a non-overwriting link, so "link" is the restore step.
+	it.each(["link", "stat"] as const)(
 		"should abort recovery and preserve history when backup %s fails",
 		async (operation) => {
 			await fs.unlink(currentTestFilePath)

@@ -10,7 +10,13 @@ import { readFileWithMissingRetry } from "../../core/task-persistence/readFileWi
 
 vi.mock("fs/promises", async () => {
 	const actual = await vi.importActual<typeof import("fs/promises")>("fs/promises")
-	return { ...actual, readdir: vi.fn(actual.readdir), rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink) }
+	return {
+		...actual,
+		readdir: vi.fn(actual.readdir),
+		rename: vi.fn(actual.rename),
+		link: vi.fn(actual.link),
+		unlink: vi.fn(actual.unlink),
+	}
 })
 
 describe("reader recovery", () => {
@@ -33,7 +39,7 @@ describe("reader recovery", () => {
 		async (step) => {
 			const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
 			const error = Object.assign(new Error("Private filesystem detail"), { code: "EIO" })
-			if (step === "restore") vi.mocked(fs.rename).mockRejectedValueOnce(error)
+			if (step === "restore") vi.mocked(fs.link).mockRejectedValueOnce(error)
 			else {
 				if (step === "locked-scan") {
 					const actual = await vi.importActual<typeof import("fs/promises")>("fs/promises")
@@ -57,6 +63,20 @@ describe("reader recovery", () => {
 		await recoverMissingJsonFile(target)
 		expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({ newest: true })
 		await expect(fs.readFile(backup)).rejects.toMatchObject({ code: "ENOENT" })
+	})
+
+	it("never restores a backup over a canonical file committed after the absence check", async () => {
+		// A writer that stole a stale lock commits between recovery's absence check and its restore.
+		const actual = await vi.importActual<typeof import("fs/promises")>("fs/promises")
+		vi.mocked(fs.link).mockImplementationOnce(async (existingPath, newPath) => {
+			await actual.writeFile(target, JSON.stringify({ newer: true }))
+			return actual.link(existingPath, newPath)
+		})
+
+		await expect(recoverMissingJsonFile(target)).resolves.toBe(true)
+
+		expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({ newer: true })
+		await expect(fs.access(backup)).rejects.toMatchObject({ code: "ENOENT" })
 	})
 
 	it("restores through the reader and reports the restoration", async () => {
