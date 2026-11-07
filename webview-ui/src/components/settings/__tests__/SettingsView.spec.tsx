@@ -4,12 +4,31 @@ import { renderWithExtensionState, screen, fireEvent, within, waitFor } from "@/
 import { act } from "@testing-library/react"
 
 import { vscode } from "@/utils/vscode"
-import { DEFAULT_CHECKPOINT_TIMEOUT_SECONDS } from "@roo-code/types"
+import { DEFAULT_CHECKPOINT_TIMEOUT_SECONDS, type ProviderSettings } from "@roo-code/types"
+import type { ApiOptionsProps } from "../ApiOptions"
 
 import SettingsView from "../SettingsView"
 
 vi.mock("@src/utils/vscode", () => ({ vscode: { postMessage: vi.fn() } }))
 
+// SettingsView hands the buffered api configuration to the provider section, so the
+// promptCacheTtl save round trip can be observed without rendering the provider tree.
+vi.mock("../ApiOptions", () => ({
+	__esModule: true,
+	default: ({
+		apiConfiguration,
+		setApiConfigurationField,
+	}: Pick<ApiOptionsProps, "apiConfiguration" | "setApiConfigurationField">) => (
+		<div data-testid="api-options">
+			<span data-testid="received-ttl">{String(apiConfiguration?.promptCacheTtl)}</span>
+			<button data-testid="set-ttl-1h" onClick={() => setApiConfigurationField("promptCacheTtl", "1h")} />
+			<button
+				data-testid="set-ttl-default"
+				onClick={() => setApiConfigurationField("promptCacheTtl", undefined)}
+			/>
+		</div>
+	),
+}))
 vi.mock("../ApiConfigManager", () => ({
 	__esModule: true,
 	default: ({ currentApiConfigName }: any) => (
@@ -802,5 +821,77 @@ describe("SettingsView - Duplicate Commands", () => {
 		// The buffered edit must be reverted before leaving Settings
 		expect(within(getSettingsContent()).queryByText("npm test")).not.toBeInTheDocument()
 		expect(onDone).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("SettingsView - promptCacheTtl save round trip", () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+	})
+
+	const renderWithConfig = (apiConfiguration: ProviderSettings) => {
+		renderWithExtensionState(<SettingsView onDone={vi.fn()} targetSection={"providers"} />, {
+			state: { currentApiConfigName: "test-config", apiConfiguration },
+		})
+	}
+
+	const posted = () =>
+		vi
+			.mocked(vscode.postMessage)
+			.mock.calls.map((call) => call[0])
+			.find((message) => message?.type === "upsertApiConfiguration")
+
+	it("restores a saved 1h from a loaded API configuration", () => {
+		// The saved value must survive a reload rather than reverting to the display
+		// default, which is what the "control reverts visually" regression looks like.
+		renderWithConfig({ promptCacheTtl: "1h" })
+
+		expect(screen.getByTestId("received-ttl").textContent).toBe("1h")
+	})
+
+	it("shows an unset knob as unset, not as a stored 5m", () => {
+		renderWithConfig({})
+
+		expect(screen.getByTestId("received-ttl").textContent).toBe("undefined")
+	})
+
+	it("buffers the change and persists 1h only on Save", () => {
+		renderWithConfig({})
+		fireEvent.click(screen.getByTestId("set-ttl-1h"))
+
+		// Toggling buffers in cachedState; nothing is persisted before Save.
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "upsertApiConfiguration" }))
+
+		fireEvent.click(screen.getByTestId("save-button"))
+
+		expect(posted()).toEqual(
+			expect.objectContaining({
+				type: "upsertApiConfiguration",
+				text: "test-config",
+				apiConfiguration: expect.objectContaining({ promptCacheTtl: "1h" }),
+			}),
+		)
+	})
+
+	it("persists a return to the default as absence, not as an explicit 5m", () => {
+		renderWithConfig({ promptCacheTtl: "1h" })
+		fireEvent.click(screen.getByTestId("set-ttl-default"))
+		fireEvent.click(screen.getByTestId("save-button"))
+
+		// Consumers apply the vendor default, so the payload must not carry "5m".
+		expect(posted()?.apiConfiguration?.promptCacheTtl).toBeUndefined()
+	})
+
+	it("preserves an explicitly stored 5m rather than collapsing it to unset", () => {
+		// "5m" and unset are different stored states even though both emit no ttl
+		// key, so the save path must not rewrite one into the other.
+		renderWithConfig({ promptCacheTtl: "5m" })
+
+		expect(screen.getByTestId("received-ttl").textContent).toBe("5m")
+
+		fireEvent.click(screen.getByTestId("set-ttl-1h"))
+		fireEvent.click(screen.getByTestId("save-button"))
+
+		expect(posted()?.apiConfiguration?.promptCacheTtl).toBe("1h")
 	})
 })
