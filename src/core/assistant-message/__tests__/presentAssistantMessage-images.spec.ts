@@ -1,9 +1,23 @@
 // npx vitest src/core/assistant-message/__tests__/presentAssistantMessage-images.spec.ts
 
-import { describe, it, expect, beforeEach, vi } from "vitest"
+import { describe, it, expect, beforeEach, beforeAll, vi } from "vitest"
 import { Anthropic } from "@anthropic-ai/sdk"
 import { presentAssistantMessage } from "../presentAssistantMessage"
 import { Task } from "../../task/Task"
+
+type UserContentBlock = Anthropic.TextBlockParam | Anthropic.ImageBlockParam | Anthropic.ToolResultBlockParam
+
+// Real Task.prototype methods, imported past the module-level automock. Binding
+// the real implementations (rather than copies of their logic) keeps these tests
+// failing when the production behavior changes.
+let realPushToolResultToUserContent: Task["pushToolResultToUserContent"]
+let realDeliverQuestionResultUnprotected: () => Promise<unknown>
+
+beforeAll(async () => {
+	const actual = await vi.importActual<typeof import("../../task/Task")>("../../task/Task")
+	realPushToolResultToUserContent = actual.Task.prototype.pushToolResultToUserContent
+	realDeliverQuestionResultUnprotected = actual.Task.prototype["deliverQuestionResultUnprotected"]
+})
 
 // Mock dependencies
 vi.mock("../../task/Task")
@@ -62,18 +76,35 @@ describe("presentAssistantMessage - Image Handling in Native Tool Calling", () =
 			ask: vi.fn().mockResolvedValue({ response: "yesButtonClicked" }),
 		}
 
-		// Add pushToolResultToUserContent method after mockTask is created so it can reference mockTask
-		mockTask.pushToolResultToUserContent = vi.fn().mockImplementation((toolResult: any) => {
-			const existingResult = mockTask.userMessageContent.find(
-				(block: any) => block.type === "tool_result" && block.tool_use_id === toolResult.tool_use_id,
-			)
-			if (existingResult) {
-				return false
-			}
-			mockTask.userMessageContent.push(toolResult)
+		// Bind the REAL Task.prototype method to this structural double: it only
+		// reads and rewrites `userMessageContent`, which the double provides.
+		mockTask.pushToolResultToUserContent = vi.fn((toolResult: Anthropic.ToolResultBlockParam) =>
+			realPushToolResultToUserContent.call(mockTask, toolResult),
+		)
+
+		// Question protocol: only the persistence boundary is stubbed. The real
+		// registerQuestion and deliverQuestionResult write through the task
+		// history store; the delivered result itself comes from the real method.
+		mockTask.clineMessages = []
+		mockTask.addToClineMessages = vi.fn().mockResolvedValue(undefined)
+		mockTask.saveClineMessages = vi.fn().mockResolvedValue(true)
+		mockTask.registerQuestion = vi.fn(async (text: string, toolCallId: string) => {
+			mockTask.pendingQuestion = { id: `question-${toolCallId}`, taskId: mockTask.taskId, toolCallId, text }
 			return true
 		})
+		mockTask.deliverQuestionResult = vi.fn(() => realDeliverQuestionResultUnprotected.call(mockTask))
 	})
+
+	// The followup tool records the user's answer on the pending question, then
+	// receives "messageResponse" from ask(), as the webview answer path does.
+	const answerFollowup = (answer: (question: string) => { text: string; images?: string[] }) =>
+		vi.fn(async (type: string, message: string) => {
+			if (type === "followup" && mockTask.pendingQuestion) {
+				mockTask.pendingQuestion = { ...mockTask.pendingQuestion, answer: answer(message) }
+				return { response: "messageResponse" }
+			}
+			return { response: "yesButtonClicked" }
+		})
 
 	it("should preserve images in tool_result for native tool calling", async () => {
 		// Set up a tool_use block with an ID (indicates native tool calling)
@@ -98,11 +129,10 @@ describe("presentAssistantMessage - Image Handling in Native Tool Calling", () =
 			},
 		}
 
-		mockTask.ask = vi.fn().mockResolvedValue({
-			response: "yesButtonClicked",
+		mockTask.ask = answerFollowup(() => ({
 			text: "I see a cat",
 			images: ["data:image/png;base64,base64ImageData"],
-		})
+		}))
 
 		// Execute presentAssistantMessage
 		await presentAssistantMessage(mockTask)
@@ -142,11 +172,7 @@ describe("presentAssistantMessage - Image Handling in Native Tool Calling", () =
 		]
 
 		// Response with text but NO images
-		mockTask.ask = vi.fn().mockResolvedValue({
-			response: "yesButtonClicked",
-			text: "My name is Alice",
-			images: undefined,
-		})
+		mockTask.ask = answerFollowup(() => ({ text: "My name is Alice", images: undefined }))
 
 		await presentAssistantMessage(mockTask)
 
@@ -158,6 +184,7 @@ describe("presentAssistantMessage - Image Handling in Native Tool Calling", () =
 
 		// When no images, content should be a string
 		expect(typeof toolResult.content).toBe("string")
+		expect(toolResult.content).toContain("My name is Alice")
 	})
 
 	it("should fail fast when tool_use is missing id (legacy/XML-style tool call)", async () => {
@@ -317,6 +344,64 @@ describe("presentAssistantMessage - Image Handling in Native Tool Calling", () =
 			expect(toolResult).toBeDefined()
 			expect(toolResult.is_error).toBe(true)
 			expect(toolResult.content).toContain("was interrupted and not executed")
+		})
+	})
+
+	describe("tool_result contiguity (GitHub #1307)", () => {
+		it("relocates an earlier tool's images after a later tool_result with no images", async () => {
+			const toolCallId1 = "tool_call_img_3"
+			const toolCallId2 = "tool_call_img_4"
+
+			// Zoo-local: a task holds one pending question at a time, so the
+			// second tool_result comes from an unknown tool, not a second followup.
+			mockTask.assistantMessageContent = [
+				{
+					type: "tool_use",
+					id: toolCallId1,
+					name: "ask_followup_question",
+					params: { question: "Q1?", follow_up: [] },
+					nativeArgs: { question: "Q1?", follow_up: [] },
+				},
+				{
+					type: "tool_use",
+					id: toolCallId2,
+					name: "not_a_real_tool",
+					params: {},
+				},
+			]
+
+			mockTask.recordToolError = vi.fn()
+			mockTask.ask = answerFollowup(() => ({
+				text: "answer a",
+				images: ["data:image/png;base64,a-result"],
+			}))
+
+			await presentAssistantMessage(mockTask)
+
+			// Anthropic rejects user messages where image blocks sit between
+			// tool_result blocks, so the first tool's image must move after the
+			// second tool_result instead of staying between them.
+			expect(mockTask.userMessageContent.map((block: UserContentBlock) => block.type)).toEqual([
+				"tool_result",
+				"tool_result",
+				"image",
+			])
+			expect(
+				mockTask.userMessageContent
+					.filter(
+						(block: UserContentBlock): block is Anthropic.ToolResultBlockParam =>
+							block.type === "tool_result",
+					)
+					.map((block: Anthropic.ToolResultBlockParam) => block.tool_use_id),
+			).toEqual([toolCallId1, toolCallId2])
+			expect(
+				mockTask.userMessageContent
+					.filter((block: UserContentBlock): block is Anthropic.ImageBlockParam => block.type === "image")
+					.map(
+						(block: Anthropic.ImageBlockParam) =>
+							(block.source as { type: "base64"; media_type: string; data: string }).data,
+					),
+			).toEqual(["a-result"])
 		})
 	})
 })
