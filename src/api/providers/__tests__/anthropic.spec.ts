@@ -533,6 +533,61 @@ describe("AnthropicHandler", () => {
 			expect(requestOptions?.headers?.["anthropic-beta"]).toContain("prompt-caching-2024-07-31")
 		})
 
+		it("should use adaptive thinking for Claude Sonnet 5.5 when reasoning is enabled", async () => {
+			const sonnetHandler = new AnthropicHandler({
+				apiKey: "test-api-key",
+				apiModelId: "claude-sonnet-5-5",
+				enableReasoningEffort: true,
+				modelMaxTokens: 32768,
+			})
+
+			const stream = sonnetHandler.createMessage(systemPrompt, [
+				{
+					role: "user",
+					content: [{ type: "text" as const, text: "Hello" }],
+				},
+			])
+
+			await collectStream(stream)
+
+			const requestBody = mockCreate.mock.calls[mockCreate.mock.calls.length - 1]?.[0]
+			const requestOptions = mockCreate.mock.calls[mockCreate.mock.calls.length - 1]?.[1]
+			expect(requestBody?.model).toBe("claude-sonnet-5-5")
+			expect(requestBody?.thinking).toEqual({ type: "adaptive" })
+			expect(requestBody?.thinking).not.toHaveProperty("budget_tokens")
+			expect(requestBody?.temperature).toBeUndefined()
+			expect(requestBody?.max_tokens).toBe(32768)
+			expect(requestOptions?.headers?.["anthropic-beta"]).toContain("prompt-caching-2024-07-31")
+		})
+
+		it("should omit thinking (never send disabled) for Claude Sonnet 5.5 when reasoning is off", async () => {
+			// Sonnet 5.5 rejects `thinking: { type: "disabled" }` with a 400, so the
+			// reasoning-off path must leave the field out entirely.
+			const sonnetHandler = new AnthropicHandler({
+				apiKey: "test-api-key",
+				apiModelId: "claude-sonnet-5-5",
+				enableReasoningEffort: false,
+			})
+
+			const stream = sonnetHandler.createMessage(systemPrompt, [
+				{
+					role: "user",
+					content: [{ type: "text" as const, text: "Hello" }],
+				},
+			])
+
+			await collectStream(stream)
+
+			const requestBody = mockCreate.mock.calls[mockCreate.mock.calls.length - 1]?.[0]
+			expect(requestBody?.model).toBe("claude-sonnet-5-5")
+			// The handler passes `thinking: undefined`; check the serialized wire body,
+			// where JSON.stringify drops undefined keys.
+			expect(requestBody?.thinking).toBeUndefined()
+			expect(JSON.parse(JSON.stringify(requestBody))).not.toHaveProperty("thinking")
+			expect(requestBody?.temperature).toBeUndefined()
+			expect(requestBody?.max_tokens).toBe(8192)
+		})
+
 		it("should use adaptive thinking for Claude Opus 5 when reasoning is enabled", async () => {
 			const opusHandler = new AnthropicHandler({
 				apiKey: "test-api-key",
@@ -1328,6 +1383,29 @@ describe("AnthropicHandler", () => {
 			expect(model.id).toBe("claude-sonnet-5")
 			expect(model.info.maxTokens).toBe(128000)
 			expect(model.info.contextWindow).toBe(1000000)
+			expect(model.maxTokens).toBe(8192)
+			expect(model.info.supportsReasoningBinary).toBe(true)
+			expect(model.info.supportsReasoningBudget).toBe(true)
+			expect(model.info.supportsPromptCache).toBe(true)
+			expect(model.info.supportsTemperature).toBe(false)
+			expect(model.reasoningBudget).toBeUndefined()
+		})
+
+		it("should handle Claude Sonnet 5.5 model correctly", () => {
+			const handler = new AnthropicHandler({
+				apiKey: "test-api-key",
+				apiModelId: "claude-sonnet-5-5",
+			})
+			const model = handler.getModel()
+			expect(model.id).toBe("claude-sonnet-5-5")
+			expect(model.info.maxTokens).toBe(128000)
+			expect(model.info.contextWindow).toBe(1000000)
+			expect(model.info.inputPrice).toBe(2.0)
+			expect(model.info.outputPrice).toBe(10.0)
+			expect(model.info.cacheWritesPrice).toBe(2.5)
+			expect(model.info.cacheWritesPrice1h).toBe(4)
+			expect(model.info.cacheReadsPrice).toBe(0.1)
+			expect(model.info.promptCacheTtlSupport).toEqual(["5m", "1h"])
 			expect(model.maxTokens).toBe(8192)
 			expect(model.info.supportsReasoningBinary).toBe(true)
 			expect(model.info.supportsReasoningBudget).toBe(true)

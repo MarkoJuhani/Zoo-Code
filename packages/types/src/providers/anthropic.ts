@@ -56,6 +56,29 @@ export const anthropicModels = {
 		description:
 			"Claude Sonnet 5 is the best combination of speed and intelligence, optimized for coding, tool use, and agentic workflows.",
 	},
+	"claude-sonnet-5-5": {
+		// https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+		maxTokens: 128_000, // Overridden to 8k if `enableReasoningEffort` is false.
+		contextWindow: 1_000_000, // 1M context window native (no beta header required)
+		supportsImages: true,
+		supportsPromptCache: true,
+		promptCacheTtlSupport: ["5m", "1h"],
+		inputPrice: 2.0, // $2 per million input tokens
+		outputPrice: 10.0, // $10 per million output tokens
+		cacheWritesPrice: 2.5, // $2.50 per million tokens (5m cache writes)
+		cacheWritesPrice1h: 4, // $4.00 per million tokens (2x input price, 1h cache writes)
+		cacheReadsPrice: 0.1, // $0.10 per million tokens (0.05x input price on Sonnet 5.5)
+		// Sonnet 5.5 runs adaptive thinking by default. Manual budget_tokens and
+		// non-default sampling parameters (temperature/top_p/top_k) return a 400.
+		// Unlike Sonnet 5, `thinking: { type: "disabled" }` also returns a 400, so
+		// the reasoning-off path must omit the thinking field (it does: see
+		// getAnthropicProviderReasoning), which leaves the model on adaptive.
+		supportsReasoningBudget: true,
+		supportsReasoningBinary: true,
+		supportsTemperature: false,
+		description:
+			"Claude Sonnet 5.5 is the best combination of speed and intelligence for everyday coding, agent, and enterprise work.",
+	},
 	"claude-sonnet-4-5": {
 		maxTokens: 64_000, // Overridden to 8k if `enableReasoningEffort` is false.
 		contextWindow: 200_000, // Default 200K, extendable to 1M with beta flag 'context-1m-2025-08-07'
