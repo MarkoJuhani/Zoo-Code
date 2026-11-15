@@ -5,8 +5,11 @@ import { Package } from "../../../shared/package"
 /**
  * Opt-in extended prompt-cache lifetime for the ChatGPT-subscription Codex backend
  * (`zoo-code.openAiCodexPromptCacheTtl`). OpenAI documents these fields for the paid
- * Responses API; the Codex backend has rejected them before (openai/codex#17815), so
- * the provider sends them only when asked and drops them for the session on rejection.
+ * Responses API. Codex CLI 0.169.0 (openai/codex#59480) sends the same per-turn
+ * `prompt_cache_options: { ttl: "30m" | "12h" }`, omitted when unset, but only when its
+ * host asks for it: the CLI's own default sends nothing. The backend has rejected these
+ * fields before (openai/codex#17815), so the provider sends them only when asked and
+ * drops them for the session on rejection.
  */
 export type CodexPromptCacheTtl = "30m" | "12h"
 

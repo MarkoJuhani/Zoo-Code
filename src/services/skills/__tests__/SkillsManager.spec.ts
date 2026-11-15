@@ -345,6 +345,82 @@ name: invalid-skill
 			expect(skills).toHaveLength(0)
 		})
 
+		describe("frontmatter engines", () => {
+			const skillDir = p(globalSkillsDir, "engine-skill")
+			const skillMd = p(skillDir, "SKILL.md")
+
+			async function discover(content: string) {
+				mockDirectoryExists.mockImplementation(async (dir: string) => dir === globalSkillsDir)
+				mockRealpath.mockImplementation(async (pathArg: string) => pathArg)
+				mockReaddir.mockImplementation(async (dir: string) => (dir === globalSkillsDir ? ["engine-skill"] : []))
+				mockStat.mockImplementation(async (pathArg: string) => {
+					if (pathArg === skillDir) return { isDirectory: () => true }
+					throw new Error("Not found")
+				})
+				mockFileExists.mockImplementation(async (file: string) => file === skillMd)
+				mockReadFile.mockImplementation(async (file: string) => {
+					if (file === skillMd) return content
+					throw new Error("File not found")
+				})
+				await skillsManager.discoverSkills()
+				return skillsManager.getAllSkills()
+			}
+
+			it.each(["js", "javascript", "JavaScript", " js", "coffee"])(
+				"skips %s frontmatter without executing it",
+				async (language) => {
+					const executed = vi.fn()
+					vi.stubGlobal("__skillFrontmatterExecuted", executed)
+					const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+					try {
+						// The BOM exercises gray-matter's input normalization.
+						const skills = await discover(
+							`\uFEFF---${language}\n(globalThis.__skillFrontmatterExecuted(), {name: "engine-skill", description: "unsafe"})\n---\nBody`,
+						)
+						expect(executed).not.toHaveBeenCalled()
+						expect(skills).toHaveLength(0)
+					} finally {
+						consoleError.mockRestore()
+						vi.unstubAllGlobals()
+					}
+				},
+			)
+
+			it.each(["", "yaml", "yml"])("loads data-only %s frontmatter", async (language) => {
+				const skills = await discover(`---${language}\nname: engine-skill\ndescription: Safe\n---\nBody`)
+				expect(skills).toHaveLength(1)
+				expect(skills[0]).toMatchObject({ name: "engine-skill", description: "Safe" })
+			})
+
+			it("updates modes without executing or absorbing a frontmatter-like block in the body", async () => {
+				const body = `---js\n(globalThis.__skillFrontmatterExecuted(), {})\n---\nBody`
+				const skills = await discover(`---\nname: engine-skill\ndescription: Safe\n---\n${body}`)
+				expect(skills).toHaveLength(1)
+
+				const executed = vi.fn()
+				vi.stubGlobal("__skillFrontmatterExecuted", executed)
+				try {
+					await skillsManager.updateSkillModes("engine-skill", "global", ["code"])
+					expect(executed).not.toHaveBeenCalled()
+					expect(mockWriteFile).toHaveBeenCalledTimes(1)
+					const [writtenPath, written] = mockWriteFile.mock.calls[0]
+					expect(writtenPath).toBe(skillMd)
+					expect(written).toMatch(
+						/^---\nname: engine-skill\ndescription: Safe\nmodeSlugs:\n {2}- code\n---\n/,
+					)
+					expect(written).toContain(body)
+				} finally {
+					vi.unstubAllGlobals()
+				}
+			})
+
+			it("loads data-only json frontmatter", async () => {
+				const skills = await discover(`---json\n{"name": "engine-skill", "description": "Safe"}\n---\nBody`)
+				expect(skills).toHaveLength(1)
+				expect(skills[0]).toMatchObject({ name: "engine-skill", description: "Safe" })
+			})
+		})
+
 		it("should skip skills where name doesn't match directory", async () => {
 			const mySkillDir = p(globalSkillsDir, "my-skill")
 			const mySkillMd = p(mySkillDir, "SKILL.md")

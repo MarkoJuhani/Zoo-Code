@@ -4157,8 +4157,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 
 		// Add environment details to the existing last user message (which contains the tool_result)
-		// This avoids creating a new user message which would cause consecutive user messages
-		const environmentDetails = await getEnvironmentDetails(this, true)
+		// This avoids creating a new user message which would cause consecutive user messages.
+		// Leave out the workspace file listing: the task's first message already carries it, and a
+		// copy per returned child would stay in every later request (Zoo-local, measured ~15% of an
+		// orchestrator's input). The model can still call list_files when it needs a fresh listing.
+		const environmentDetails = await getEnvironmentDetails(this, false)
 		let lastUserMsgIndex = -1
 		for (let i = this.apiConversationHistory.length - 1; i >= 0; i--) {
 			if (this.apiConversationHistory[i].role === "user") {

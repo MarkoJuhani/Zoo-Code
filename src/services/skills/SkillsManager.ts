@@ -7,6 +7,7 @@ import type { ClineProvider } from "../../core/webview/ClineProvider"
 import { getGlobalRooDirectory, getGlobalAgentsDirectory, getProjectAgentsDirectoryForCwd } from "../roo-config"
 import { directoryExists, fileExists } from "../roo-config"
 import { SkillMetadata, SkillContent } from "../../shared/skills"
+import { parseDataOnlyFrontmatter } from "../../utils/frontmatter"
 import { modes, getAllModes } from "../../shared/modes"
 import {
 	validateSkillName as validateSkillNameShared,
@@ -101,8 +102,8 @@ export class SkillsManager {
 		try {
 			const fileContent = await fs.readFile(skillMdPath, "utf-8")
 
-			// Use gray-matter to parse frontmatter
-			const { data: frontmatter, content: body } = matter(fileContent)
+			// Parse data-only frontmatter; executable engines such as `---js` are refused.
+			const { data: frontmatter, content: body } = parseDataOnlyFrontmatter(fileContent)
 
 			// Validate required fields (only name and description for now)
 			if (!frontmatter.name || typeof frontmatter.name !== "string") {
@@ -274,7 +275,8 @@ export class SkillsManager {
 
 		// Read skill content from disk
 		const fileContent = await fs.readFile(skill.path, "utf-8")
-		const { content: body } = matter(fileContent)
+		// The file may have changed since discovery, so apply the data-only rule again.
+		const { content: body } = parseDataOnlyFrontmatter(fileContent)
 
 		return {
 			...skill,
@@ -540,7 +542,7 @@ Add your skill instructions here.
 
 		// Read the current SKILL.md file
 		const fileContent = await fs.readFile(skill.path, "utf-8")
-		const { data: frontmatter, content: body } = matter(fileContent)
+		const { data: frontmatter, content: body } = parseDataOnlyFrontmatter(fileContent)
 
 		// Update the frontmatter with new modeSlugs
 		if (newModeSlugs && newModeSlugs.length > 0) {
@@ -553,8 +555,9 @@ Add your skill instructions here.
 			delete frontmatter.mode
 		}
 
-		// Serialize back to SKILL.md format
-		const newContent = matter.stringify(body, frontmatter)
+		// Serialize back to SKILL.md format. Pass a file object: given a string, gray-matter
+		// re-parses it with no engine restriction, so a body that opens with `---js` would run.
+		const newContent = matter.stringify({ content: body }, frontmatter)
 		await fs.writeFile(skill.path, newContent, "utf-8")
 
 		// Refresh skills list

@@ -102,6 +102,7 @@ const RESPONSES_LITE_MODEL_IDS = new Set<OpenAiCodexModelId>([
 	"gpt-6-sol",
 	"gpt-6-luna",
 	"gpt-6.1-sol",
+	"gpt-6.1-terra",
 ])
 
 /**
