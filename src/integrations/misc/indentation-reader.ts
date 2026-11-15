@@ -227,6 +227,11 @@ function findHeaderEnd(lines: LineRecord[]): number {
 /**
  * Format lines with line numbers, applying truncation to long lines.
  */
+/** Marker appended to a line cut by formatWithLineNumbers; names how much of the line is shown. */
+export function truncatedLineMarker(shownChars: number, totalChars: number): string {
+	return ` … [line truncated: showing first ${shownChars} of ${totalChars} characters]`
+}
+
 export function formatWithLineNumbers(lines: LineRecord[], maxLineLength: number = MAX_LINE_LENGTH): string {
 	if (lines.length === 0) return ""
 	const maxLineNumWidth = String(lines[lines.length - 1]?.lineNumber || 1).length
@@ -236,9 +241,14 @@ export function formatWithLineNumbers(lines: LineRecord[], maxLineLength: number
 			const lineNum = String(line.lineNumber).padStart(maxLineNumWidth, " ")
 			let content = line.content
 
-			// Truncate long lines
+			// Truncate long lines with an explicit marker. A bare "..." looked like file content,
+			// so a model could not tell that a constraint or contract on this line was cut short.
 			if (content.length > maxLineLength) {
-				content = content.substring(0, maxLineLength - 3) + "..."
+				let end = maxLineLength
+				// Never split a UTF-16 surrogate pair.
+				const lastKept = content.charCodeAt(end - 1)
+				if (lastKept >= 0xd800 && lastKept <= 0xdbff) end--
+				content = `${content.substring(0, end)}${truncatedLineMarker(end, content.length)}`
 			}
 
 			return `${lineNum} | ${content}`

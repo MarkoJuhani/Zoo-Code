@@ -242,8 +242,23 @@ describe("formatWithLineNumbers", () => {
 		]
 
 		const result = formatWithLineNumbers(lines, 100)
-		expect(result.length).toBeLessThan(longLine.length)
-		expect(result).toContain("...")
+		expect(result).toBe(`1 | ${"x".repeat(100)} … [line truncated: showing first 100 of 600 characters]`)
+	})
+
+	it("should leave a line at exactly the limit unchanged", () => {
+		const lines: LineRecord[] = [
+			{ lineNumber: 1, content: "y".repeat(100), indentLevel: 0, isBlank: false, isBlockStart: false },
+		]
+		expect(formatWithLineNumbers(lines, 100)).toBe(`1 | ${"y".repeat(100)}`)
+	})
+
+	it("should not split a surrogate pair at the cut", () => {
+		// 99 ASCII characters, then an emoji (two UTF-16 units) straddling the 100-unit limit.
+		const content = `${"z".repeat(99)}😀${"z".repeat(50)}`
+		const lines: LineRecord[] = [{ lineNumber: 1, content, indentLevel: 0, isBlank: false, isBlockStart: false }]
+		expect(formatWithLineNumbers(lines, 100)).toBe(
+			`1 | ${"z".repeat(99)} … [line truncated: showing first 99 of ${content.length} characters]`,
+		)
 	})
 
 	it("should handle empty array", () => {
