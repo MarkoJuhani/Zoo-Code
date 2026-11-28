@@ -344,3 +344,68 @@ describe("GPT-6.1 Sol provider-specific contracts", () => {
 		}
 	})
 })
+
+// GPT-6.2 values come from developers.openai.com/api/docs/models/gpt-6.2-{astra,sol}
+// and Codex models.json (max_context_window=872K). The docs reject reasoning effort
+// "none" and state no flex price, so neither model offers "none" or a flex tier.
+describe("GPT-6.2 Astra and Sol provider-specific contracts", () => {
+	it.each([
+		["gpt-6.2-astra", { input: 8, output: 40, cacheWrite: 10, cacheWrite12h: 20, cacheRead: 0.4 }],
+		["gpt-6.2-sol", { input: 2, output: 10, cacheWrite: 2.5, cacheWrite12h: 5, cacheRead: 0.1 }],
+	] as const)("prices native %s with a 2x priority tier and no flex tier", (id, price) => {
+		const model = openAiNativeModels[id]
+		expect(model).toMatchObject({
+			maxTokens: 128000,
+			contextWindow: 1_050_000,
+			supportsImages: true,
+			supportsPromptCache: true,
+			supportsReasoningEffort: ["low", "medium", "high", "xhigh", "max"],
+			requiredReasoningEffort: true,
+			reasoningEffort: "medium",
+			inputPrice: price.input,
+			outputPrice: price.output,
+			cacheWritesPrice: price.cacheWrite,
+			cacheWritesPrice12h: price.cacheWrite12h,
+			cacheReadsPrice: price.cacheRead,
+			longContextPricing: {
+				thresholdTokens: 272_000,
+				inputPriceMultiplier: 2,
+				outputPriceMultiplier: 1.5,
+				cacheWritesPriceMultiplier: 2,
+				cacheReadsPriceMultiplier: 2,
+				appliesToServiceTiers: ["default", "priority"],
+			},
+			supportsVerbosity: true,
+			supportsTemperature: false,
+		})
+		expect(model.tiers).toEqual([
+			{
+				name: "priority",
+				contextWindow: 1_050_000,
+				inputPrice: price.input * 2,
+				outputPrice: price.output * 2,
+				cacheWritesPrice: price.cacheWrite * 2,
+				cacheReadsPrice: price.cacheRead * 2,
+			},
+		])
+	})
+
+	it.each(["gpt-6.2-astra", "gpt-6.2-sol"] as const)(
+		"routes Codex %s through the subscription with required low reasoning",
+		(id) => {
+			expect(openAiCodexModels[id]).toMatchObject({
+				maxTokens: 128000,
+				contextWindow: 872_000,
+				supportsImages: true,
+				supportsPromptCache: true,
+				supportsReasoningEffort: ["low", "medium", "high", "xhigh", "max"],
+				requiredReasoningEffort: true,
+				reasoningEffort: "low",
+				inputPrice: 0,
+				outputPrice: 0,
+				supportsVerbosity: true,
+				supportsTemperature: false,
+			})
+		},
+	)
+})

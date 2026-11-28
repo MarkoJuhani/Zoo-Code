@@ -16,6 +16,7 @@ import {
 import { AskIgnoredError } from "./AskIgnoredError"
 import { RateLimitClock, createRateLimitClock } from "./RateLimitClock"
 import { StreamStallMonitor } from "./StreamStallMonitor"
+import { StreamIdleTimeoutError, StreamIdleWatchdog } from "./StreamIdleWatchdog"
 import { RequestPrepTimeline } from "./RequestPrepTimeline"
 import {
 	RunawayToolArgumentsError,
@@ -4280,6 +4281,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			retryAttempt?: number
 			userMessageWasRemoved?: boolean // Track if user message was removed due to empty response
 			runawayRetried?: boolean // A runaway tool call was already retried once automatically
+			idleRetried?: boolean // A silent response was already retried once automatically
 		}
 
 		const stack: StackItem[] = [{ userContent, includeFileDetails, retryAttempt: 0 }]
@@ -4559,6 +4561,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				this.streamingToolCallIndices.clear()
 				const nativeToolCallParserScope = NativeToolCallParser.createScope()
 				const runawayGuard = new RunawayToolArgumentsGuard()
+				const idleWatchdog = new StreamIdleWatchdog()
 
 				await this.diffViewProvider.reset()
 
@@ -4599,11 +4602,21 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				try {
 					const iterator = stream[Symbol.asyncIterator]()
 
-					// Diagnostics only: times each wait for the provider, never alters it.
+					// The monitor only logs; the idle watchdog stops a response that went silent
+					// after it started, which the generic mid-stream retry below then resends.
 					const nextChunkWithAbort = async () => {
 						streamMonitor.waitStarted()
-						const next = await nextChunkRacedWithAbort()
-						streamMonitor.chunkReceived(next.done ? undefined : next.value, next.done === true)
+						const next = await idleWatchdog.race(nextChunkRacedWithAbort(), (idle) => {
+							this.providerRef
+								.deref()
+								?.log(
+									`[stream-guard] ERROR reasons=idleTimeout task=${this.taskId} instance=${this.instanceId} phase=${idle.phase} quietMs=${idle.quietMs} lastChunk=${idle.lastChunkType} action=${currentItem.idleRetried === true ? "ask" : "retry"}`,
+								)
+							this.currentRequestAbortController?.abort()
+						})
+						const chunk = next.done ? undefined : next.value
+						idleWatchdog.observe(chunk)
+						streamMonitor.chunkReceived(chunk, next.done === true)
 						return next
 					}
 
@@ -5093,10 +5106,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 						const rawErrorMessage =
 							getThrownMessage(error) ?? JSON.stringify(serializeError(error), null, 2)
-						// The runaway guard stops the stream on Zoo's side, so the provider is not to blame.
+						// The runaway guard and the idle watchdog stop the stream on Zoo's side, and their
+						// messages already say why, so the "terminated by provider" prefix would mislead.
 						const streamingFailedMessage = this.abort
 							? undefined
-							: error instanceof RunawayToolArgumentsError
+							: error instanceof RunawayToolArgumentsError || error instanceof StreamIdleTimeoutError
 								? rawErrorMessage
 								: `${t("common:interruption.streamTerminatedByProvider")}: ${rawErrorMessage}`
 
@@ -5130,6 +5144,27 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								includeFileDetails: false,
 								retryAttempt: 0,
 								runawayRetried: true,
+								idleRetried: currentItem.idleRetried,
+							})
+							continue
+						} else if (error instanceof StreamIdleTimeoutError) {
+							// The model did nothing wrong, so resend the same content without a note.
+							// Retry once automatically; if it goes silent again in this turn, ask, so a
+							// persistent upstream stall cannot resend the full context every 90 s.
+							if (currentItem.idleRetried === true) {
+								const { response } = await this.ask("api_req_failed", rawErrorMessage)
+								if (response !== "yesButtonClicked") {
+									throw new Error("API request failed")
+								}
+								await this.say("api_req_retried")
+							}
+							// retryAttempt stays as is: it also bounds context-window truncation retries.
+							stack.push({
+								userContent: currentUserContent,
+								includeFileDetails: false,
+								retryAttempt: currentItem.retryAttempt ?? 0,
+								runawayRetried: currentItem.runawayRetried,
+								idleRetried: true,
 							})
 							continue
 						} else if (error instanceof OutputTokenLimitError) {
@@ -5147,6 +5182,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								includeFileDetails: false,
 								retryAttempt: 0,
 								runawayRetried: currentItem.runawayRetried,
+								idleRetried: currentItem.idleRetried,
 							})
 							continue
 						} else {
@@ -5179,6 +5215,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								retryAttempt: (currentItem.retryAttempt ?? 0) + 1,
 								// Same turn: a later runaway must still ask instead of auto-retrying again.
 								runawayRetried: currentItem.runawayRetried,
+								idleRetried: currentItem.idleRetried,
 							})
 
 							// Continue to retry the request
@@ -5657,6 +5694,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							retryAttempt: (currentItem.retryAttempt ?? 0) + 1,
 							userMessageWasRemoved: removedCurrentUserMessage,
 							runawayRetried: currentItem.runawayRetried,
+							idleRetried: currentItem.idleRetried,
 						})
 
 						// Continue to retry the request
@@ -5679,6 +5717,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								retryAttempt: (currentItem.retryAttempt ?? 0) + 1,
 								userMessageWasRemoved: removedCurrentUserMessage,
 								runawayRetried: currentItem.runawayRetried,
+								idleRetried: currentItem.idleRetried,
 							})
 
 							// Continue to retry the request

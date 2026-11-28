@@ -9,6 +9,8 @@ import { providerIdentifiers } from "@roo-code/types/provider-identifiers"
 import { findLast } from "../../../shared/array"
 import { TelemetryService } from "@roo-code/telemetry"
 
+import type { ApiStreamChunk } from "../../../api/transform/stream"
+
 import { Task } from "../Task"
 import { ClineProvider } from "../../webview/ClineProvider"
 
@@ -87,6 +89,21 @@ vi.mock("../../../utils/fs", () => ({
 vi.mock("../../../i18n", () => ({
 	t: (key: string) => key,
 }))
+
+// Millisecond limits keep the idle-watchdog cases on real timers; the real limits are covered
+// in StreamIdleWatchdog.spec.ts.
+const TEST_IDLE_LIMITS_MS = { output: 20, reasoning: 40 } as const
+vi.mock("../StreamIdleWatchdog", async (importOriginal) => {
+	const mod = await importOriginal<typeof import("../StreamIdleWatchdog")>()
+	return {
+		...mod,
+		StreamIdleWatchdog: class extends mod.StreamIdleWatchdog {
+			constructor() {
+				super(TEST_IDLE_LIMITS_MS)
+			}
+		},
+	}
+})
 
 // Zoo: saveClineMessages runs inside the real ordinary-persistence fence, which needs an
 // existing storage root. Without one the save fails before the saveTaskMessages hook runs.
@@ -225,5 +242,139 @@ describe("Task abort-reason race", () => {
 		expect(result).toBe(false)
 		expect(abortTaskSpy).toHaveBeenCalledOnce()
 		expect(task.abortReason).toBe("streaming_failed")
+	})
+
+	describe("idle watchdog", () => {
+		const toolChunk: ApiStreamChunk = {
+			type: "tool_call_partial",
+			index: 0,
+			id: "call_1",
+			name: "read_file",
+			arguments: '{"path":',
+		}
+		/** Upstream that only sends keepalives: no further chunk ever arrives. */
+		const silence = () => new Promise<never>(() => {})
+		const idleLogLines = (provider: ReturnType<typeof makeMockProvider>) =>
+			provider.log.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("idleTimeout"))
+
+		it("aborts a silent request after tool-call output and retries the same content", async () => {
+			const mockProvider = makeMockProvider()
+			const task = new Task({
+				// Double cast: plain object satisfies only the methods called by this code path.
+				provider: mockProvider as unknown as ClineProvider,
+				apiConfiguration: mockApiConfig,
+				task: "test task",
+				startTask: false,
+			})
+			vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
+			vi.spyOn(task, "dispose").mockResolvedValue(undefined)
+
+			const retryAttempts: number[] = []
+			const controllers: AbortController[] = []
+			task["attemptApiRequest"] = async function* (retryAttempt: number) {
+				retryAttempts.push(retryAttempt)
+				const controller = new AbortController()
+				task.currentRequestAbortController = controller
+				controllers.push(controller)
+				if (retryAttempts.length === 1) {
+					yield toolChunk
+					await silence()
+				}
+				// End the test after the retry starts.
+				task["abortReason"] = "user_cancelled"
+				task["abort"] = true
+				throw new Error("stop after retry")
+			}
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "help me" }])
+
+			// The idle retry keeps retryAttempt, which also bounds context-window truncation retries.
+			expect(retryAttempts).toEqual([0, 0])
+			expect(controllers[0].signal.aborted).toBe(true)
+			const firstRequest = task.clineMessages.find((m) => m.say === "api_req_started")
+			const parsed = JSON.parse(firstRequest?.text ?? "{}") as {
+				cancelReason?: string
+				streamingFailedMessage?: string
+			}
+			expect(parsed.cancelReason).toBe("streaming_failed")
+			// Zoo stopped this request, so the message must not blame the provider.
+			expect(parsed.streamingFailedMessage).toMatch(
+				/^No response data for \d+ s after the model started its output/,
+			)
+			const lines = idleLogLines(mockProvider)
+			expect(lines).toHaveLength(1)
+			expect(lines[0]).toContain("phase=output")
+			expect(lines[0]).toContain("lastChunk=tool_call_partial")
+			expect(lines[0]).toContain("action=retry")
+		})
+
+		it("asks instead of retrying again when the retried response also goes silent", async () => {
+			const mockProvider = makeMockProvider()
+			const task = new Task({
+				// Double cast: plain object satisfies only the methods called by this code path.
+				provider: mockProvider as unknown as ClineProvider,
+				apiConfiguration: mockApiConfig,
+				task: "test task",
+				startTask: false,
+			})
+			vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
+			vi.spyOn(task, "dispose").mockResolvedValue(undefined)
+			const askSpy = vi.spyOn(task, "ask").mockResolvedValue({ response: "noButtonClicked" })
+
+			let calls = 0
+			task["attemptApiRequest"] = async function* () {
+				calls++
+				task.currentRequestAbortController = new AbortController()
+				yield toolChunk
+				await silence()
+			}
+
+			// Declining the prompt fails the request; the outer handler turns that into a result.
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "help me" }]).catch(() => undefined)
+
+			expect(calls).toBe(2)
+			expect(askSpy).toHaveBeenCalledOnce()
+			expect(askSpy).toHaveBeenCalledWith("api_req_failed", expect.stringMatching(/^No response data/))
+			const actions = idleLogLines(mockProvider).map((line) => /action=(\w+)/.exec(line)?.[1])
+			expect(actions).toEqual(["retry", "ask"])
+		})
+
+		it("keeps user_cancelled when the user cancels during a quiet wait", async () => {
+			const mockProvider = makeMockProvider()
+			const task = new Task({
+				// Double cast: plain object satisfies only the methods called by this code path.
+				provider: mockProvider as unknown as ClineProvider,
+				apiConfiguration: mockApiConfig,
+				task: "test task",
+				startTask: false,
+			})
+			vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
+			vi.spyOn(task, "dispose").mockResolvedValue(undefined)
+			const abortTaskSpy = vi.spyOn(task, "abortTask")
+
+			let calls = 0
+			task["attemptApiRequest"] = async function* () {
+				calls++
+				const controller = new AbortController()
+				task.currentRequestAbortController = controller
+				yield toolChunk
+				// Cancel well before the 20 ms output limit, the way cancelTask does.
+				setTimeout(() => {
+					task["abortReason"] = "user_cancelled"
+					task["abort"] = true
+					controller.abort()
+				}, 2)
+				await silence()
+			}
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "help me" }])
+			// Past the limit: a cleared timer must not log or abort anything later.
+			await new Promise((resolve) => setTimeout(resolve, 3 * TEST_IDLE_LIMITS_MS.output))
+
+			expect(calls).toBe(1)
+			expect(abortTaskSpy).toHaveBeenCalledOnce()
+			expect(task.abortReason).toBe("user_cancelled")
+			expect(idleLogLines(mockProvider)).toHaveLength(0)
+		})
 	})
 })

@@ -173,6 +173,21 @@ describe("OpenAiCodexHandler.createMessage", () => {
 		},
 	)
 
+	it.each(["gpt-6.2-astra", "gpt-6.2-sol"])(
+		"routes %s through Lite with its low reasoning default",
+		async (apiModelId) => {
+			const handler = new OpenAiCodexHandler({ apiModelId })
+			vitest.spyOn(openAiCodexOAuthManager, "getAccessToken").mockResolvedValue("test-token")
+			vitest.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("test-account")
+			const create = vitest.fn().mockResolvedValue(createCompletedStream())
+			Reflect.set(handler, "client", { responses: { create } })
+			await collectStream(handler.createMessage("System", []))
+			expect(create.mock.calls[0][0].model).toBe(apiModelId)
+			expect(create.mock.calls[0][0].reasoning.effort).toBe("low")
+			expect(create.mock.calls[0][1].headers["x-openai-internal-codex-responses-lite"]).toBe("true")
+		},
+	)
+
 	it("sends the priority service tier in streaming SDK requests when Fast is selected", async () => {
 		const handler = new OpenAiCodexHandler({
 			apiModelId: "gpt-5.6-sol",

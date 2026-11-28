@@ -8,6 +8,29 @@ import * as vscode from "vscode"
 export const LOCK_TEXT_SYMBOL = "\u{1F512}"
 
 /**
+ * Commands that validateCommand() checks against .rooignore when they are the
+ * first word of a command. getInstructions() lists the same commands so the
+ * prompt never claims more or less enforcement than validateCommand() applies.
+ */
+export const ROOIGNORE_FILE_READING_COMMANDS: readonly string[] = [
+	// Unix commands
+	"cat",
+	"less",
+	"more",
+	"head",
+	"tail",
+	"grep",
+	"awk",
+	"sed",
+	// PowerShell commands and aliases
+	"get-content",
+	"gc",
+	"type",
+	"select-string",
+	"sls",
+]
+
+/**
  * Controls LLM access to files by enforcing ignore patterns.
  * Designed to be instantiated once in Cline.ts and passed to file manipulation services.
  * Uses the 'ignore' library to support standard .gitignore syntax in .rooignore files.
@@ -130,26 +153,7 @@ export class RooIgnoreController {
 		const parts = command.trim().split(/\s+/)
 		const baseCommand = parts[0].toLowerCase()
 
-		// Commands that read file contents
-		const fileReadingCommands = [
-			// Unix commands
-			"cat",
-			"less",
-			"more",
-			"head",
-			"tail",
-			"grep",
-			"awk",
-			"sed",
-			// PowerShell commands and aliases
-			"get-content",
-			"gc",
-			"type",
-			"select-string",
-			"sls",
-		]
-
-		if (fileReadingCommands.includes(baseCommand)) {
+		if (ROOIGNORE_FILE_READING_COMMANDS.includes(baseCommand)) {
 			// Check each argument that could be a file path
 			for (let i = 1; i < parts.length; i++) {
 				const arg = parts[i]
@@ -200,7 +204,9 @@ export class RooIgnoreController {
 	}
 
 	/**
-	 * Get formatted instructions about the .rooignore file for the LLM
+	 * Get formatted instructions about the .rooignore file for the LLM.
+	 * The text must describe exactly what is enforced: agents that read a broader
+	 * claim refuse legitimate commands and report denials that never happened.
 	 * @returns Formatted instructions or undefined if .rooignore doesn't exist
 	 */
 	getInstructions(): string | undefined {
@@ -208,6 +214,16 @@ export class RooIgnoreController {
 			return undefined
 		}
 
-		return `# .rooignore\n\n(The following is provided by a root-level .rooignore file where the user has specified files and directories that should not be accessed. When using list_files, you'll notice a ${LOCK_TEXT_SYMBOL} next to files that are blocked. Attempting to access the file's contents e.g. through read_file will result in an error.)\n\n${this.rooIgnoreContent}\n.rooignore`
+		const commands = ROOIGNORE_FILE_READING_COMMANDS.join(", ")
+		const enforcement = [
+			"The user's root-level .rooignore file lists the paths below. Zoo Code enforces it only as follows:",
+			'- File tools: reading, writing, or editing a matching path with read_file or a file write/edit tool fails with an "Access blocked by .rooignore" error.',
+			`- Listings and search: list_files hides matching paths, or shows them with ${LOCK_TEXT_SYMBOL} when ignored files are shown; search_files and list_code_definition_names leave them out of results.`,
+			`- execute_command: a command fails with the same error only when its first word is one of: ${commands}; and one of its relative path arguments matches.`,
+			"Other commands, including scripts that read a matching file, are not checked against .rooignore; the normal command-approval rules decide whether they run.",
+			"A path is blocked only when a tool returns that error. Do not refuse in advance or report a .rooignore denial you did not receive.",
+		].join("\n")
+
+		return `# .rooignore\n\n(${enforcement})\n\n${this.rooIgnoreContent}\n.rooignore`
 	}
 }

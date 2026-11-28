@@ -230,8 +230,7 @@ describe("RooIgnore Response Formatting", () => {
 			expect(instructions).toContain("*.log")
 
 			// Should explain what the lock symbol means
-			expect(instructions).toContain("you'll notice a")
-			expect(instructions).toContain("next to files that are blocked")
+			expect(instructions).toContain(`or shows them with ${LOCK_TEXT_SYMBOL} when ignored files are shown`)
 		})
 
 		/**

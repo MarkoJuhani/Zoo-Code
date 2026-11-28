@@ -2,7 +2,7 @@
 
 import type { Mock } from "vitest"
 
-import { RooIgnoreController, LOCK_TEXT_SYMBOL } from "../RooIgnoreController"
+import { RooIgnoreController, LOCK_TEXT_SYMBOL, ROOIGNORE_FILE_READING_COMMANDS } from "../RooIgnoreController"
 import * as vscode from "vscode"
 import * as path from "path"
 import * as fs from "fs/promises"
@@ -402,6 +402,39 @@ describe("RooIgnoreController", () => {
 			expect(instructions).toContain("node_modules")
 			expect(instructions).toContain(".git")
 			expect(instructions).toContain("secrets/**")
+		})
+
+		/**
+		 * The text must state what is enforced, no more and no less: agents that
+		 * read "should not be accessed" refused commands Zoo Code never blocks.
+		 */
+		it("should describe exactly the enforcement that validateCommand applies", async () => {
+			mockFileExists.mockResolvedValue(true)
+			mockReadFile.mockResolvedValue("*.log")
+			await controller.initialize()
+
+			const instructions = controller.getInstructions()
+
+			// Every enforced command is named, and each one really is blocked.
+			for (const command of ROOIGNORE_FILE_READING_COMMANDS) {
+				expect(instructions).toContain(command)
+				expect(controller.validateCommand(`${command} odoo.log`)).toBe("odoo.log")
+			}
+
+			// Other commands are left to command approval, and really are not blocked.
+			expect(instructions).toContain(
+				"Other commands, including scripts that read a matching file, are not checked against .rooignore; the normal command-approval rules decide whether they run.",
+			)
+			expect(controller.validateCommand("python parse_log.py odoo.log")).toBeUndefined()
+
+			// File tools fail with the error message the tools actually return.
+			expect(instructions).toContain('"Access blocked by .rooignore" error')
+			expect(instructions).toContain(
+				"Do not refuse in advance or report a .rooignore denial you did not receive.",
+			)
+
+			// The old blanket claim is gone.
+			expect(instructions).not.toContain("should not be accessed")
 		})
 
 		/**
